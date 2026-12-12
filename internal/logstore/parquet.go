@@ -2,6 +2,7 @@ package logstore
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
@@ -27,9 +28,10 @@ import (
 const (
 	defaultQueryLimit = 200
 	maxQueryLimit     = 2000
-	maxScanRows       = 50_000
 	partitionDateFmt  = "2006-01-02"
 )
+
+var parquetMaxScanRows = 50_000
 
 type parquetRow struct {
 	ID          string `parquet:"id"`
@@ -136,6 +138,12 @@ func (s *ParquetStore) appendAndListFiles(ctx context.Context, workspaceID strin
 }
 
 func writePartitionFile(dir string, rows []parquetRow, now time.Time) (string, []byte, error) {
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].Timestamp == rows[j].Timestamp {
+			return rows[i].ID > rows[j].ID
+		}
+		return rows[i].Timestamp > rows[j].Timestamp
+	})
 	var buf bytes.Buffer
 	writer := parquet.NewGenericWriter[parquetRow](&buf)
 	if _, err := writer.Write(rows); err != nil {
@@ -232,6 +240,10 @@ func (s *ParquetStore) Query(ctx context.Context, workspaceID string, q models.L
 		return result, err
 	}
 
+	cursorTS, cursorID, err := ParseCursor(q.Cursor)
+	if err != nil {
+		return result, err
+	}
 	limit := q.Limit
 	if limit <= 0 {
 		limit = defaultQueryLimit
@@ -258,11 +270,23 @@ func (s *ParquetStore) Query(ctx context.Context, workspaceID string, q models.L
 
 	needle := strings.ToLower(q.Query)
 	matched := make([]models.SecurityLogEvent, 0, 64)
-	total := 0
-	scanned := 0
+	total, scanned, skipped := 0, 0, 0
+	var lastScannedTS int64
+	var lastScannedID string
+	scanCapHit := false
+	recordSkip := func(path string) {
+		result.Partial = true
+		skipped++
+		if skipped <= 5 {
+			result.Warnings = append(result.Warnings, "skipped unreadable partition file "+filepath.Base(path))
+		}
+	}
 
 scan:
 	for _, part := range partitions {
+		if !cursorTS.IsZero() && part.date.After(utcDate(cursorTS)) {
+			continue
+		}
 		if !sinceDate.IsZero() && part.date.Before(sinceDate) {
 			continue
 		}
@@ -273,37 +297,76 @@ scan:
 		if err != nil {
 			return result, err
 		}
+		eligible := make([]partitionFileMeta, 0, len(files))
 		for _, path := range files {
 			if err := ctx.Err(); err != nil {
 				return result, err
 			}
-			if scanned >= maxScanRows {
-				break scan
+			_, minTS, maxTS, ok, statErr := parquetFileStats(path)
+			if statErr != nil {
+				recordSkip(path)
+				continue
 			}
-			n, err := scanPartitionFile(path, func(row parquetRow) {
-				if !matchesQuery(row, q, needle) {
-					return
+			if !ok {
+				continue
+			}
+			if !q.Since.IsZero() && maxTS < q.Since.UTC().UnixNano() {
+				continue
+			}
+			if !q.Until.IsZero() && minTS > q.Until.UTC().UnixNano() {
+				continue
+			}
+			if !cursorTS.IsZero() {
+				if cursorID == "" && minTS >= cursorTS.UnixNano() {
+					continue
 				}
+				if cursorID != "" && minTS > cursorTS.UnixNano() {
+					continue
+				}
+			}
+			eligible = append(eligible, partitionFileMeta{path: path, minTS: minTS, maxTS: maxTS})
+		}
+		// Order by max event timestamp so scan-cap cursors never skip newer unvisited files.
+		sort.Slice(eligible, func(i, j int) bool {
+			if eligible[i].maxTS == eligible[j].maxTS {
+				return eligible[i].path > eligible[j].path
+			}
+			return eligible[i].maxTS > eligible[j].maxTS
+		})
+
+		if err := scanPartitionMerged(ctx, eligible, cursorTS, cursorID, recordSkip, func(row parquetRow) bool {
+			if scanned >= parquetMaxScanRows {
+				scanCapHit = true
+				return false
+			}
+			scanned++
+			if scanned == 1 || row.Timestamp < lastScannedTS || (row.Timestamp == lastScannedTS && row.ID < lastScannedID) {
+				lastScannedTS = row.Timestamp
+				lastScannedID = row.ID
+			}
+			if matchesQuery(row, q, needle) {
 				total++
 				matched = append(matched, eventFromRow(row))
-			}, maxScanRows-scanned)
-			scanned += n
-			if err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return result, ctxErr
-				}
-				continue // skip corrupt partition files
 			}
+			return true
+		}); err != nil {
+			return result, err
+		}
+		if scanCapHit {
+			break scan
 		}
 	}
-
+	if skipped > 5 {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("skipped %d additional unreadable partition files", skipped-5))
+	}
 	sort.Slice(matched, func(i, j int) bool {
 		if matched[i].Timestamp.Equal(matched[j].Timestamp) {
 			return matched[i].ID > matched[j].ID
 		}
 		return matched[i].Timestamp.After(matched[j].Timestamp)
 	})
-	if len(matched) > limit {
+	limitTruncated := len(matched) > limit
+	if limitTruncated {
 		matched = matched[:limit]
 	}
 
@@ -311,45 +374,203 @@ scan:
 	if err != nil {
 		return result, err
 	}
+	result.ScannedCount = scanned
+	result.MatchedCount = total
+	result.ReturnedCount = len(matched)
+	result.Truncated = scanCapHit || total > limit
+	if scanCapHit {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("log scan reached %d-row scan limit; refine filters or use cursor pagination for remaining events", parquetMaxScanRows))
+	}
+	if result.Truncated {
+		if limitTruncated && len(matched) > 0 {
+			last := matched[len(matched)-1]
+			result.NextCursor = EncodeCursor(last.Timestamp, last.ID)
+		} else if scanCapHit && scanned > 0 {
+			result.NextCursor = EncodeCursor(time.Unix(0, lastScannedTS).UTC(), lastScannedID)
+		} else if len(matched) > 0 {
+			last := matched[len(matched)-1]
+			result.NextCursor = EncodeCursor(last.Timestamp, last.ID)
+		}
+	}
 	result.Events = matched
 	result.Total = total
 	result.Stats = stats
 	return result, nil
 }
 
-func scanPartitionFile(path string, visit func(parquetRow), budget int) (int, error) {
+type partitionFileMeta struct {
+	path  string
+	minTS int64
+	maxTS int64
+}
+
+type parquetFileScanner struct {
+	path   string
+	f      *os.File
+	reader *parquet.GenericReader[parquetRow]
+	buf    []parquetRow
+	idx    int
+	n      int
+	eof    bool
+	cur    parquetRow
+}
+
+func openParquetFileScanner(path string) (*parquetFileScanner, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return 0, fmt.Errorf("logstore: open partition: %w", err)
+		return nil, err
 	}
-	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	file, err := parquet.OpenFile(f, info.Size())
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return &parquetFileScanner{
+		path:   path,
+		f:      f,
+		reader: parquet.NewGenericReader[parquetRow](file),
+		buf:    make([]parquetRow, 256),
+	}, nil
+}
 
-	reader := parquet.NewGenericReader[parquetRow](f)
-	defer reader.Close()
+func (sc *parquetFileScanner) close() {
+	if sc.reader != nil {
+		_ = sc.reader.Close()
+		sc.reader = nil
+	}
+	if sc.f != nil {
+		_ = sc.f.Close()
+		sc.f = nil
+	}
+}
 
-	buf := make([]parquetRow, 512)
-	scanned := 0
-	for scanned < budget {
-		want := len(buf)
-		if remaining := budget - scanned; remaining < want {
-			want = remaining
+func (sc *parquetFileScanner) nextEligible(cursorTS time.Time, cursorID string) (bool, error) {
+	cns := cursorTS.UnixNano()
+	hasCursor := !cursorTS.IsZero()
+	for {
+		if sc.idx >= sc.n {
+			if sc.eof {
+				return false, nil
+			}
+			n, err := sc.reader.Read(sc.buf)
+			if err != nil && err != io.EOF {
+				return false, err
+			}
+			if err == io.EOF {
+				sc.eof = true
+			}
+			if n == 0 {
+				if sc.eof {
+					return false, nil
+				}
+				return false, io.ErrNoProgress
+			}
+			sc.n = n
+			sc.idx = 0
 		}
-		n, err := reader.Read(buf[:want])
-		for i := 0; i < n; i++ {
-			visit(buf[i])
+		row := sc.buf[sc.idx]
+		sc.idx++
+		if hasCursor {
+			if cursorID == "" && row.Timestamp >= cns {
+				continue
+			}
+			if cursorID != "" && (row.Timestamp > cns || (row.Timestamp == cns && row.ID >= cursorID)) {
+				continue
+			}
 		}
-		scanned += n
-		if err == io.EOF {
-			break
+		sc.cur = row
+		return true, nil
+	}
+}
+
+type parquetScannerHeap []*parquetFileScanner
+
+func (h parquetScannerHeap) Len() int { return len(h) }
+func (h parquetScannerHeap) Less(i, j int) bool {
+	if h[i].cur.Timestamp == h[j].cur.Timestamp {
+		return h[i].cur.ID > h[j].cur.ID
+	}
+	return h[i].cur.Timestamp > h[j].cur.Timestamp
+}
+func (h parquetScannerHeap) Swap(i, j int) { h[i], h[j] = h[j], h[i] }
+func (h *parquetScannerHeap) Push(x any)   { *h = append(*h, x.(*parquetFileScanner)) }
+func (h *parquetScannerHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	old[n-1] = nil
+	*h = old[:n-1]
+	return item
+}
+
+func scanPartitionMerged(ctx context.Context, files []partitionFileMeta, cursorTS time.Time, cursorID string, onSkip func(string), visit func(parquetRow) bool) error {
+	var h parquetScannerHeap
+	defer func() {
+		for _, sc := range h {
+			sc.close()
 		}
+	}()
+
+	nextIdx := 0
+	openNext := func() error {
+		for nextIdx < len(files) && (len(h) == 0 || files[nextIdx].maxTS >= h[0].cur.Timestamp) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			meta := files[nextIdx]
+			nextIdx++
+			sc, err := openParquetFileScanner(meta.path)
+			if err != nil {
+				onSkip(meta.path)
+				continue
+			}
+			ok, err := sc.nextEligible(cursorTS, cursorID)
+			if err != nil {
+				sc.close()
+				onSkip(meta.path)
+				continue
+			}
+			if !ok {
+				sc.close()
+				continue
+			}
+			heap.Push(&h, sc)
+		}
+		return nil
+	}
+
+	if err := openNext(); err != nil {
+		return err
+	}
+	for len(h) > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		top := h[0]
+		if !visit(top.cur) {
+			return nil
+		}
+		ok, err := top.nextEligible(cursorTS, cursorID)
 		if err != nil {
-			return scanned, fmt.Errorf("logstore: read partition: %w", err)
+			heap.Pop(&h)
+			top.close()
+			onSkip(top.path)
+		} else if !ok {
+			heap.Pop(&h)
+			top.close()
+		} else {
+			heap.Fix(&h, 0)
 		}
-		if n == 0 {
-			break
+		if err := openNext(); err != nil {
+			return err
 		}
 	}
-	return scanned, nil
+	return nil
 }
 
 func matchesQuery(row parquetRow, q models.LogQuery, needle string) bool {
