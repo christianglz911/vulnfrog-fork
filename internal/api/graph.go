@@ -54,6 +54,70 @@ func (s *Server) queryRecentRuntimeEvents(ctx context.Context, workspaceID, host
 	return out
 }
 
+// queryRecentRuntimeEventsByHost batches workspace eBPF reads with cursor pagination so busy or excluded hosts cannot starve other hosts.
+func (s *Server) queryRecentRuntimeEventsByHost(ctx context.Context, workspaceID string, hostIDs map[string]struct{}, window time.Duration) map[string][]models.RuntimeEvent {
+	out := make(map[string][]models.RuntimeEvent, len(hostIDs))
+	if s.logStore == nil || window <= 0 || len(hostIDs) == 0 {
+		return out
+	}
+	if len(hostIDs) == 1 {
+		for hid := range hostIDs {
+			out[hid] = s.queryRecentRuntimeEvents(ctx, workspaceID, hid, window)
+		}
+		return out
+	}
+
+	const (
+		perHostLimit = 500
+		pageLimit    = 2000
+		maxPages     = 10
+	)
+	since := time.Now().UTC().Add(-window)
+	cursor := ""
+	fullHosts := 0
+	exhausted := false
+	for page := 0; page < maxPages; page++ {
+		res, err := s.logStore.Query(ctx, workspaceID, models.LogQuery{
+			Source: "ebpf",
+			Since:  since,
+			Limit:  pageLimit,
+			Cursor: cursor,
+		})
+		if err != nil {
+			log.Printf("api: query runtime events for graph: %v", err)
+			return out
+		}
+		for _, event := range res.Events {
+			if !strings.EqualFold(strings.TrimSpace(event.Source), "ebpf") {
+				continue
+			}
+			if _, want := hostIDs[event.HostID]; !want {
+				continue
+			}
+			if len(out[event.HostID]) >= perHostLimit {
+				continue
+			}
+			out[event.HostID] = append(out[event.HostID], ebpf.LogEventToRuntimeEvent(event))
+			if len(out[event.HostID]) == perHostLimit {
+				fullHosts++
+			}
+		}
+		if fullHosts >= len(hostIDs) || !res.Truncated || res.NextCursor == "" || res.NextCursor == cursor {
+			exhausted = true
+			break
+		}
+		cursor = res.NextCursor
+	}
+	if !exhausted {
+		for hid := range hostIDs {
+			if len(out[hid]) == 0 {
+				out[hid] = s.queryRecentRuntimeEvents(ctx, workspaceID, hid, window)
+			}
+		}
+	}
+	return out
+}
+
 // filterHostsForGraph drops non-matching hosts before any snapshot, finding, or log lookups.
 func filterHostsForGraph(hosts []models.Host, hostFilter string, tags map[string]string) []models.Host {
 	if hostFilter == "" && len(tags) == 0 {
@@ -98,33 +162,49 @@ func (s *Server) handleAttackPaths(w http.ResponseWriter, r *http.Request, p *au
 		return
 	}
 	hosts = filterHostsForGraph(hosts, hostFilter, tagFilter)
-	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "unable to load snapshots")
-		return
-	}
-	inputs := make([]analyzer.GraphHostInput, 0, len(hosts))
-	for _, host := range hosts {
-		input := analyzer.GraphHostInput{Host: host}
-		if snap := snapshots[host.ID]; snap != nil {
-			input.Snapshot = snap
-			input.RuntimeEvents = s.queryRecentRuntimeEvents(ctx, p.WorkspaceID, host.ID, 24*time.Hour)
-		}
-		findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: host.ID})
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "unable to list findings")
-			return
-		}
-		s.enrichFindings(findings)
-		input.Findings = findings
-		inputs = append(inputs, input)
-	}
-
 	filter := analyzer.AttackPathFilter{
 		HostID:   hostFilter,
 		Tags:     tagFilter,
 		Severity: severity,
 		Limit:    limit,
+	}
+	if len(hosts) == 0 {
+		writeJSON(w, http.StatusOK, analyzer.BuildAttackPaths(p.WorkspaceID, nil, filter, s.graphOptions()))
+		return
+	}
+	snapshots, err := s.latestSnapshots(ctx, p.WorkspaceID, hosts)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to load snapshots")
+		return
+	}
+	hostID := ""
+	if hostFilter != "" && len(hosts) == 1 {
+		hostID = hosts[0].ID
+	}
+	findings, err := s.store.ListFindings(ctx, p.WorkspaceID, store.FindingFilter{HostID: hostID, Status: models.FindingStatusOpen})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "unable to list findings")
+		return
+	}
+	s.enrichFindings(findings)
+	byHost := make(map[string][]models.Finding, len(hosts))
+	for _, finding := range findings {
+		byHost[finding.HostID] = append(byHost[finding.HostID], finding)
+	}
+	targetHostIDs := make(map[string]struct{}, len(hosts))
+	for _, host := range hosts {
+		if snapshots[host.ID] != nil {
+			targetHostIDs[host.ID] = struct{}{}
+		}
+	}
+	events := s.queryRecentRuntimeEventsByHost(ctx, p.WorkspaceID, targetHostIDs, 24*time.Hour)
+	inputs := make([]analyzer.GraphHostInput, 0, len(hosts))
+	for _, host := range hosts {
+		input := analyzer.GraphHostInput{Host: host, Snapshot: snapshots[host.ID], Findings: byHost[host.ID]}
+		if input.Snapshot != nil {
+			input.RuntimeEvents = events[host.ID]
+		}
+		inputs = append(inputs, input)
 	}
 	response := analyzer.BuildAttackPaths(p.WorkspaceID, inputs, filter, s.graphOptions())
 	writeJSON(w, http.StatusOK, response)
