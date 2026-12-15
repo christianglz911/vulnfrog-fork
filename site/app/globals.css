@@ -1,0 +1,147 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+/* Dark mode is a class on <html>, set before paint by the script in app/layout.tsx:
+   the visitor's saved choice from the header toggle, else the OS setting. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Screens wide and tall enough to pin the hero chat and phone (components/hero-stage.tsx, which
+   repeats this query as STAGE_QUERY). */
+@custom-variant stage (@media (min-width: 64rem) and (min-height: 40rem));
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-geist-mono);
+  --color-ring: var(--ring);
+  --color-input: var(--input);
+  --color-border: var(--border);
+  --color-destructive: var(--destructive);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-accent: var(--accent);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-muted: var(--muted);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-secondary: var(--secondary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-primary: var(--primary);
+  --color-brand: var(--brand);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-popover: var(--popover);
+  --color-card-foreground: var(--card-foreground);
+  --color-card: var(--card);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+  --radius-2xl: calc(var(--radius) * 1.8);
+  --radius-3xl: calc(var(--radius) * 2.2);
+  --radius-4xl: calc(var(--radius) * 2.6);
+}
+
+:root {
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.145 0 0);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.145 0 0);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.145 0 0);
+  --primary: #2f852d;
+  --primary-foreground: #ffffff;
+  --brand: #3d9a3a;
+  --secondary: oklch(0.97 0 0);
+  --secondary-foreground: oklch(0.205 0 0);
+  --muted: oklch(0.97 0 0);
+  /* 0.52, not shadcn's 0.556: keeps grey text above 4.5:1 contrast on the muted use-case band too. */
+  --muted-foreground: oklch(0.52 0 0);
+  --accent: oklch(0.97 0 0);
+  --accent-foreground: oklch(0.205 0 0);
+  --destructive: oklch(0.577 0.245 27.325);
+  --border: oklch(0.922 0 0);
+  --input: oklch(0.922 0 0);
+  --ring: #3d9a3a;
+  --radius: 0.625rem;
+}
+
+.dark {
+  color-scheme: dark;
+  --background: oklch(0.145 0 0);
+  --foreground: oklch(0.985 0 0);
+  --card: oklch(0.205 0 0);
+  --card-foreground: oklch(0.985 0 0);
+  --popover: oklch(0.205 0 0);
+  --popover-foreground: oklch(0.985 0 0);
+  --primary: #2f852d;
+  --primary-foreground: #ffffff;
+  --secondary: oklch(0.269 0 0);
+  --secondary-foreground: oklch(0.985 0 0);
+  --muted: oklch(0.269 0 0);
+  --muted-foreground: oklch(0.708 0 0);
+  --accent: oklch(0.269 0 0);
+  --accent-foreground: oklch(0.985 0 0);
+  --destructive: oklch(0.704 0.191 22.216);
+  --border: oklch(1 0 0 / 10%);
+  --input: oklch(1 0 0 / 15%);
+  --ring: #3d9a3a;
+}
+
+/* ---------- Entrance animations ----------
+   [data-enter]: the header and hero. Plain CSS, so they play on first paint without waiting for
+     JavaScript. --i sets the order (100ms apart); --enter-x, --enter-y and --enter-blur tune where
+     they start (from below unless told otherwise).
+   [data-reveal]: everything further down. Hidden until components/reveal-on-scroll.tsx sees it
+     scroll into view and adds [data-revealed]. Nothing is hidden without JavaScript, in print, or
+     for visitors who ask for reduced motion. */
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    translate: var(--enter-x, 0) var(--enter-y, 24px);
+    filter: blur(var(--enter-blur, 6px));
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  /* Header links glide to their section. data-scroll-behavior on <html> keeps page changes instant. */
+  html {
+    scroll-behavior: smooth;
+  }
+  /* Fill backwards only, so a finished animation leaves no transform or filter behind. */
+  [data-enter] {
+    animation: rise-in 0.8s cubic-bezier(0.2, 0.7, 0.2, 1) calc(var(--i, 0) * 100ms + 60ms) backwards;
+  }
+  [data-revealed] {
+    animation: rise-in 0.8s cubic-bezier(0.2, 0.7, 0.2, 1) var(--reveal-delay, 0ms) backwards;
+  }
+}
+
+@media screen and (scripting: enabled) and (prefers-reduced-motion: no-preference) {
+  [data-reveal]:not([data-revealed]) {
+    opacity: 0;
+  }
+}
+
+/* The use-case band's backdrop: a still, faint green grid under a soft glow, fading out toward the edges. */
+.grid-backdrop {
+  --line: color-mix(in oklab, var(--brand) 10%, transparent);
+  background-image:
+    radial-gradient(circle 620px at 50% 160px, color-mix(in oklab, var(--brand) 7%, transparent), transparent 70%),
+    linear-gradient(to right, var(--line) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--line) 1px, transparent 1px);
+  background-size: auto, 44px 44px, 44px 44px;
+  background-position: 0 0, 50% 0, 50% 0;
+  mask-image: radial-gradient(ellipse at 50% 35%, #000 25%, transparent 80%);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+  html {
+    @apply font-sans;
+  }
+}
