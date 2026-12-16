@@ -504,6 +504,7 @@ type FirewallRule struct {
 	Protocol  string `json:"protocol"`
 	Port      string `json:"port"`
 	From      string `json:"from"`
+	Family    string `json:"family,omitempty"`
 	Raw       string `json:"raw,omitempty"`
 }
 
@@ -556,6 +557,7 @@ type PackageInfo struct {
 	Arch      string `json:"arch,omitempty"`
 	Ecosystem string `json:"ecosystem"`
 	Manager   string `json:"manager"`
+	Source    string `json:"source,omitempty"`
 }
 
 type TLSCertInfo struct {
